@@ -1,0 +1,208 @@
+name: Measure report summaries in fresh Python processes
+on:
+  push:
+    branches: ['verify/xml-summary-paths-6ff2924']
+permissions:
+  contents: read
+jobs:
+  reports:
+    if: github.repository == 'star-explosion/plip'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12']
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 6ff29242ee86a3fab47b96103b6a022c7cafdaa9
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: pharmai/plip
+          ref: caaf145537ba28035727c379e57820ad9296ba27
+          path: beta
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify development and apply the exact same two lines to the beta reader
+        id: setup
+        run: |
+          set -euo pipefail
+          git log -2 --format=%H
+          git -C beta log -1 --format=%H
+          test "$(git rev-parse HEAD)" = 6ff29242ee86a3fab47b96103b6a022c7cafdaa9
+          test "$(git rev-parse HEAD^)" = 0b18a90e33aa3ee8135495ad9022a085b8b783ca
+          test "$(git -C beta rev-parse HEAD)" = caaf145537ba28035727c379e57820ad9296ba27
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD
+          git worktree add --detach ../parent HEAD^
+          git -C beta worktree add --detach "$PWD/../beta-original" HEAD
+          git diff HEAD^ HEAD -- plip/exchange/xml.py | git -C beta apply -
+          git -C beta diff --check
+          git -C beta diff
+          python -VV
+          lscpu | grep 'Model name'
+          python -m pip install lxml
+          python -m pip list
+      - name: Save the outputs of the existing XML writer and round-trip tests
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y python3-openbabel python3-lxml python3-numpy
+          python -m pip install --target "$PWD/../deps" --no-deps gemmi
+          /usr/bin/python3 -VV
+          cat > export_reports.py <<'PY'
+          from pathlib import Path
+          from contextlib import redirect_stdout
+          from io import StringIO
+          from lxml import etree as E
+          import sys, unittest
+          from unittest.mock import patch
+          target=Path(sys.argv[1])
+          mode=sys.argv[2]
+          if mode=='pdb':
+              from plip.test import test_xml_writer as tw
+              for method,code in [('test_pi_stacking','4dst'),('test_pication','6nhb')]:
+                  output=StringIO()
+                  suite=tw.XMLWriterTest(method)
+                  with redirect_stdout(output):
+                      suite.debug()
+                  xml=output.getvalue().encode()
+                  root=E.fromstring(xml)
+                  assert root.find('pdbid').text.lower().startswith(code) and len(root.findall('bindingsite'))>0
+                  print('EXPORTED',code,root.find('pdbid').text,len(xml),len(root.findall('bindingsite')))
+                  (target/(code+'.xml')).write_bytes(xml)
+          else:
+              from plip.test import test_xml_parser as tp
+              original=tp.PlipXML
+              items=[]
+              def collect(source):
+                  items.append(source.getvalue())
+                  return original(source)
+              with patch.object(tp,'PlipXML',collect):
+                  tp.DirectMmcifXMLParserTest('test_round_trip').debug()
+              assert len(items)==2 and b'<input_name>4YN3</input_name>' in items[0]
+              print('EXPORTED','4yn3',len(items[0]),len(E.fromstring(items[0]).findall('bindingsite')))
+              (target/'4yn3.xml').write_bytes(items[0])
+          PY
+          ROOT="$PWD"
+          DEPS="$PWD/../deps"
+          (cd ../parent/plip/test && PYTHONPATH="$ROOT/../parent:$DEPS" /usr/bin/python3 "$ROOT/export_reports.py" "$ROOT" pdb)
+          (cd ../beta-original/plip/test && PYTHONPATH="$ROOT/../beta-original:$DEPS" /usr/bin/python3 "$ROOT/export_reports.py" "$ROOT" cif)
+      - name: Check the complete parsed objects and time repeated reads and standalone commands
+        run: |
+          set -euo pipefail
+          cat > summaries.py <<'PY'
+          from pathlib import Path
+          from copy import deepcopy
+          from lxml import etree as E
+          import gc, importlib.util, io, json, statistics as st, sys, time
+          from unittest.mock import patch
+          
+          here=Path.cwd()
+          def load(key,base):
+              path=base/'plip/exchange/xml.py'
+              spec=importlib.util.spec_from_file_location(key,path)
+              mod=importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(mod)
+              print('SOURCE',key,mod.__file__)
+              return mod
+          def normalize(o):
+              if isinstance(o,E._ElementTree):return ('tree',E.tostring(o))
+              if isinstance(o,E._Element):return ('element',o.getroottree().getpath(o),E.tostring(o))
+              if isinstance(o,E._ElementUnicodeResult):return ('text',str(o),o.getparent().getroottree().getpath(o.getparent()))
+              if isinstance(o,dict):return ('dict',[(normalize(k),normalize(v))for k,v in o.items()])
+              if isinstance(o,(list,tuple)):return (type(o).__name__,[normalize(v)for v in o])
+              if hasattr(o,'__dict__'):return (type(o).__name__,normalize(vars(o)))
+              return (type(o).__name__,repr(o))
+          def compare(mods,tag,blob,n):
+              snap=None
+              counters=[]
+              for k,m in enumerate(mods):
+                  with patch.object(m,'BSite',wraps=m.BSite) as constructor:
+                      doc=m.PlipXML(io.BytesIO(blob))
+                  counters.append(constructor.call_count)
+                  assert constructor.call_count==n*(2-k)
+                  assert len(doc.doc.xpath('//bindingsite'))==n
+                  if tag in ('shadow','cif_fallback'):
+                      assert doc.num_bsites==8 and len(doc.bsites)==8
+                      assert list(doc.bsites.values())[2].longname=='last'
+                      assert list(doc.bsites.values())[2].bindingsite.get('id')=='3'
+                      if tag=='cif_fallback':assert doc.pdbid=='TEST_CIF'
+                  else:assert doc.num_bsites==n
+                  value=normalize(doc)
+                  if k==0:snap=value
+                  else:assert snap==value,tag
+              print('EQUAL',tag,n,counters)
+          def timing(mods,tag,path,n):
+              raw=[[],[]]
+              for i in range(-2,12):
+                  for k in ([0,1]if i%2==0 else [1,0]):
+                      gc.collect()
+                      read=mods[k].PlipXML
+                      start=time.perf_counter_ns()
+                      for j in range(n):
+                          read(str(path))
+                      ms=(time.perf_counter_ns()-start)/1e6/n
+                      if i>=0:raw[k].append(ms)
+              a,b=raw
+              print('RAW',tag,json.dumps(raw))
+              print('TIMING',tag,n,st.median(a),st.median(b),st.median(100-100*y/x for x,y in zip(a,b)),sum(y<x for x,y in zip(a,b)))
+          
+          import subprocess,os
+          print('VERSION',sys.version,E.LXML_VERSION,E.LIBXML_VERSION)
+          base=here.parent/'parent'
+          beta=here/'beta'
+          oldbeta=here.parent/'beta-original'
+          dev=[load('dev0',base),load('dev1',here)]
+          trial=[load('beta0',oldbeta),load('beta1',beta)]
+          sample=here/'plip/test/xml/1vsn.report.xml'
+          pdbs=[sample,here/'4dst.xml',here/'6nhb.xml']
+          for p in pdbs+[here/'4yn3.xml']:
+              blob=p.read_bytes()
+              n=len(E.fromstring(blob).findall('bindingsite'))
+              for mods in ([trial] if p.name=='4yn3.xml'else [dev,trial]):
+                  compare(mods,p.name,blob,n)
+          timing(dev,'4dst',pdbs[1],20)
+          timing(dev,'6nhb',pdbs[2],20)
+          timing(trial,'4yn3',here/'4yn3.xml',15)
+          # The timed child imports PLIP, opens a file per input, collects per-site counts and writes TSV.
+          child=r"""
+          import sys
+          from plip.exchange.xml import PlipXML
+          for path in sys.argv[1:]:
+              report=PlipXML(path)
+              for site in report.bsites.values():
+                  print(site.uniqueid,site.num_contacts,site.counts['total'],sep='\t')
+          """
+          for source in (base,here):
+              probe="from plip.exchange import xml;from pathlib import Path;import sys;print('SOURCE child',xml.__file__);assert Path(xml.__file__).resolve()==Path(sys.argv[1]).resolve()"
+              subprocess.run([sys.executable,'-B','-c',probe,str(source/'plip/exchange/xml.py')],cwd=here.parent,env={**os.environ,'PYTHONPATH':str(source)},check=True)
+          for label,paths in [('single',[sample]),('batch',pdbs*10)]:
+              raw=[[],[]]
+              ref=None
+              args=[sys.executable,'-B','-c',child,*map(str,paths)]
+              for i in range(-2,12):
+                  for k in ([0,1]if i%2==0 else [1,0]):
+                      env={**os.environ,'PYTHONPATH':str([base,here][k])}
+                      start=time.perf_counter_ns()
+                      res=subprocess.run(args,cwd=here.parent,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=15)
+                      elapsed=(time.perf_counter_ns()-start)/1e6
+                      assert res.returncode==0 and not res.stderr,(res.returncode,res.stderr[:330])
+                      if ref is None:ref=res.stdout
+                      assert res.stdout==ref and len(ref.splitlines())==len(paths)
+                      if i>=0:raw[k].append(elapsed)
+              a,b=raw
+              print('RAW',label,json.dumps(raw))
+              print('TIMING',label,len(paths),st.median(a),st.median(b),st.median(100-100*y/x for x,y in zip(a,b)),sum(y<x for x,y in zip(a,b)))
+              print('TSV_OK',label,len(paths),len(ref),28)
+          PY
+          python -u summaries.py
+          git diff --exit-code HEAD -- plip/exchange/xml.py
