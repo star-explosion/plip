@@ -1,0 +1,175 @@
+name: Compare reading distinct XML reports from the PLIP test files
+on:
+  push:
+    branches: ['verify/xml-unique-6ff2924']
+permissions:
+  contents: read
+jobs:
+  reports:
+    if: github.repository == 'star-explosion/plip'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 6ff29242ee86a3fab47b96103b6a022c7cafdaa9
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@d1af373bdf6d2a003fc7eb787cdc422fc85ab0aa
+        with:
+          pixi-version: v0.87.0
+          run-install: false
+          cache: false
+      - name: Verify sources and prepare declared dependencies
+        run: |
+          set -euxo pipefail
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 6ff29242ee86a3fab47b96103b6a022c7cafdaa9
+          test "$(git rev-parse HEAD^)" = 0b18a90e33aa3ee8135495ad9022a085b8b783ca
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = plip/exchange/xml.py
+          git diff HEAD^ HEAD
+          git worktree add --detach ../original HEAD^
+          cat > pixi.toml <<'TOML'
+          [workspace]
+          name = "xml-checks"
+          channels = ["conda-forge"]
+          platforms = ["linux-64"]
+          [dependencies]
+          python = "3.12.*"
+          numpy = ">=2,<3"
+          lxml = ">=5,<7"
+          openbabel = "==3.2.1"
+          TOML
+          pixi install
+          pixi run python -VV
+          pixi list | grep -E '^(python |openbabel |numpy |lxml )' || pixi list
+          pixi run python -c "import sys, numpy, lxml.etree as E; from openbabel import openbabel as ob; print('VERSIONS',sys.version,numpy.__version__,E.LXML_VERSION,ob.OBReleaseVersion()); assert ob.OBReleaseVersion() == '3.2.1'"
+          lscpu | grep 'Model name'
+      - name: Exercise the existing reader and writer tests
+        run: |
+          set -euo pipefail
+          pixi run python -P - <<'PY'
+          from pathlib import Path
+          import subprocess,sys,os
+          for src in [Path('../original').resolve(),Path.cwd()]:
+              print('Testing',src,flush=True)
+              cmd=[sys.executable,'-P','-m','unittest','-v','plip.test.test_xml_parser','plip.test.test_xml_writer']
+              subprocess.run(cmd,cwd=src/'plip/test',env={**os.environ,'PYTHONPATH':str(src)},stdout=subprocess.DEVNULL,check=True)
+          PY
+      - name: Export each repository PDB fixture with the original command, outside timing
+        run: |
+          set -euo pipefail
+          cat > export.py <<'PY'
+          import sys, os, subprocess, time
+          from pathlib import Path
+          from lxml import etree as E
+          base=Path('../original').resolve()
+          files=sorted((base/'plip/test/pdb').glob('*.pdb'))
+          out=Path('corpus').resolve()
+          out.mkdir()
+          summary=[]
+          start=time.monotonic()
+          for f in files:
+              folder=out/f.stem
+              folder.mkdir()
+              cmd=[sys.executable,'-P','-m','plip.plipcmd','-f',str(f),'-o',str(folder),'-x','-s','--maxthreads','1']
+              p=subprocess.run(cmd,cwd=folder,env={**os.environ,"PYTHONPATH":str(base)},capture_output=True,timeout=150)
+              xmls=sorted(folder.rglob('*.xml'))
+              if p.returncode or len(xmls)!=1:
+                  print('NO_REPORT',f.name,p.returncode,len(xmls),p.stderr[-200:])
+                  continue
+              path,=xmls
+              n=len(E.parse(str(path)).xpath('//bindingsite'))
+              print('EXPORTED',f.name,n,path.stat().st_size)
+              summary.append((str(path),n))
+          print('CORPUS',len(files),len(summary),sum(n==0 for _,n in summary),sum(n>1 for _,n in summary),sum(n for _,n in summary),'generation_sec',time.monotonic()-start)
+          assert len(summary)>=30 and any(n>1 for _,n in summary)
+          Path('files.txt').write_text(''.join(path+'\n'for path,n in summary))
+          PY
+          pixi run python -P -u export.py
+      - name: Compare every parsed field, site order and number of BSite constructions
+        run: |
+          set -euo pipefail
+          cat > compare.py <<'PY'
+          import importlib.util,sys
+          from unittest.mock import patch
+          from pathlib import Path
+          from lxml import etree as E
+          readers=[]
+          for key,src in [('original',Path('../original')),('candidate',Path.cwd())]:
+              spec=importlib.util.spec_from_file_location(key,src/'plip/exchange/xml.py')
+              mod=importlib.util.module_from_spec(spec)
+              sys.modules[key]=mod
+              spec.loader.exec_module(mod)
+              readers.append(mod)
+              print('SOURCE',key,mod.__file__)
+          def norm(o):
+              if isinstance(o,E._ElementTree):return ('tree',E.tostring(o))
+              if isinstance(o,E._Element):return ('element',o.getroottree().getpath(o),E.tostring(o))
+              if isinstance(o,E._ElementUnicodeResult):
+                  parent=o.getparent()
+                  return ('text',str(o),None if parent is None else parent.getroottree().getpath(parent))
+              if isinstance(o,dict):return ('dict',[(norm(k),norm(v)) for k,v in o.items()])
+              if isinstance(o,(list,tuple)):return (type(o).__name__,[norm(v)for v in o])
+              if hasattr(o,'__dict__'):return (type(o).__name__,norm(vars(o)))
+              return (type(o).__name__,repr(o))
+          paths=Path('files.txt').read_text().splitlines()
+          ct=[0,0]
+          sizes=[]
+          for path in paths:
+              n=len(E.parse(path).xpath('//bindingsite'))
+              for k,m in enumerate(readers):
+                  with patch.object(m,'BSite',wraps=m.BSite)as constructor:
+                      x=m.PlipXML(path)
+                  assert constructor.call_count==n*(2-k)
+                  ct[k]+=constructor.call_count
+                  if k==0:ref=norm(x)
+                  else:assert ref==norm(x),path
+              sizes.append(x.num_bsites)
+          print("EXACT",len(paths),sum(sizes),sum(n>1 for n in sizes),max(sizes),ct)
+          PY
+          pixi run python -P -u compare.py
+      - name: Summarize every report once per fresh interpreter
+        run: |
+          set -euo pipefail
+          cat > timing.py <<'PY'
+          import os,sys,subprocess,time,statistics as st
+          from pathlib import Path
+          child="""from plip.exchange.xml import PlipXML
+          import sys
+          for p in sys.argv[1:]:
+              doc=PlipXML(p)
+              print(doc.filename,doc.num_bsites,sep='\\t')
+              for site in doc.bsites.values():
+                  print(site.uniqueid,site.num_contacts,site.counts['total'],sep='\\t')
+          """
+          paths=Path('files.txt').read_text().splitlines()
+          envs=[]
+          for root in [Path('../original').resolve(),Path.cwd()]:
+              env={**os.environ,'PYTHONPATH':str(root)}
+              envs.append(env)
+              got=subprocess.check_output([sys.executable,'-P','-c','from plip.exchange import xml;print(xml.__file__)'],env=env)
+              assert Path(got.decode().strip()).resolve()==root/'plip/exchange/xml.py'
+              print("IMPORTED",got.decode().strip())
+          ref=None
+          raw=[[],[]]
+          for r in range(-2,16):
+              for i in (r%2,1-r%2):
+                  start=time.perf_counter_ns()
+                  p=subprocess.run([sys.executable,'-P','-c',child,*paths],env=envs[i],capture_output=True,check=True)
+                  dt=(time.perf_counter_ns()-start)*1e-6
+                  if ref is None:ref=p.stdout
+                  assert ref==p.stdout and len(p.stdout.splitlines())>=len(paths) and not p.stderr
+                  if r>=0:raw[i].append(dt)
+              if r>=0:print('PAIR',r,raw[0][-1],raw[1][-1])
+          a,b=raw
+          print('TSV',len(paths),len(ref.splitlines()),len(ref),36)
+          print('SUMMARY',st.median(a),st.median(b),st.median(100*(1-y/x)for x,y in zip(a,b)),sum(y<x for x,y in zip(a,b)))
+          PY
+          pixi run python -P -u timing.py
+          git diff --exit-code HEAD -- plip/exchange/xml.py
