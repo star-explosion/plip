@@ -286,7 +286,8 @@ class PlipXML(XMLStorage):
         self.excluded = self.doc.xpath('/report/excluded_ligands/excluded_ligand/text()')
 
         # Parse binding site information
-        self.bsites = {BSite(bs, self.pdbid).bsid: BSite(bs, self.pdbid) for bs in self.doc.xpath('//bindingsite')}
+        sites = (BSite(bs, self.pdbid) for bs in self.doc.xpath('//bindingsite'))
+        self.bsites = {site.bsid: site for site in sites}
         self.num_bsites = len(self.bsites)
 
     def load_data(self, xmlfile: str) -> None:
